@@ -1,0 +1,7 @@
+domain,site,start_date,end_date,solar_angle,out_dir
+3,DSNY,21-Apr,12-May,40,2027\P1C1
+3,OSBS,21-Apr,12-May,40,2027\P1C1
+3,JERC,21-Apr,12-May,40,2027\P1C1
+7,GRSM,14-May,27-Jun,40,2027\P1C1
+7,MLBS,14-May,27-Jun,40,2027\P1C1
+7,ORNL,14-May,27-Jun,40,2027\P1C1

@@ -7,19 +7,23 @@ Output goes to the output\ folder next to this script; --out-dir selects a subfo
 Examples
   python site_solar_angle_check.py DSNY --year 2027 --solar-min 30 35 40 45 --out-dir 2027/P1C1
   python site_solar_angle_check.py BARR TOOL --year 2030
+  python site_solar_angle_check.py --survey-csv surveys_2027.csv --year 2027 --solar-min 40
   python site_solar_angle_check.py --custom-site MYSITE 40.0 -105.2 1600 6 --year 2028
 """
 import argparse
 import csv
 import sys
+from datetime import datetime
 from pathlib import Path
 
+import dateutil.parser
 import numpy as np
 import pandas as pd
 
 from solar_ephemeris import DEFAULT_DELTAT_FILE, compute_solar_ephemeris, datetime64_to_jd
 
-SITES_FILE = Path(__file__).resolve().parent / "sites.csv"
+DATA_DIR = Path(__file__).resolve().parent / "data"
+SITES_FILE = DATA_DIR / "sites.csv"
 OUTPUT_ROOT = Path(r"C:\Users\jmusinsky\Documents\Python Scripts\SolarAngle_Calculations\output")
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
@@ -85,36 +89,86 @@ def write_results(path, site, lat, lon, utc_offset, solar_min, starts, ends):
             f.write(f"{s.strftime(TIME_FMT)}\t{e.strftime(TIME_FMT)}\n")
 
 
-def output_name(year, site, solar_min, tag_min):
-    suffix = f"_minEl{solar_min:g}deg" if tag_min else ""
-    return f"{year}_{site}{suffix}_Acceptable_Solar_angles.txt"
+def output_name(year, site, solar_min):
+    return f"{year}_{site}_minEl{solar_min:g}deg_Acceptable_Solar_angles.txt"
+
+
+def parse_survey_date(text, year):
+    """Parse e.g. '2027-04-21', '4/21/2027' or 'Apr 21' (missing year -> `year`)."""
+    return pd.Timestamp(dateutil.parser.parse(str(text), default=datetime(year, 1, 1))).normalize()
+
+
+def load_surveys(path, year):
+    """Read survey records: site, start_date, end_date, solar_angle, optional out_dir.
+
+    One output file is made per record. A blank/missing solar_angle falls back to
+    --solar-min. A bare filename is looked up in the data folder if not found as given.
+    """
+    path = Path(path)
+    if not path.exists() and (DATA_DIR / path).exists():
+        path = DATA_DIR / path
+    surveys = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            r = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
+            angle = r.get("solar_angle", "")
+            surveys.append(dict(site=r["site"],
+                                start=parse_survey_date(r["start_date"], year),
+                                end=parse_survey_date(r["end_date"], year),
+                                solar_min=float(angle) if angle else None,
+                                out_dir=r.get("out_dir", "")))
+    return surveys
+
+
+def subset_windows(starts, ends, utc_offset, first_day, last_day):
+    """Keep windows whose local calendar day lies in [first_day, last_day]."""
+    local_day = (starts - pd.Timedelta(hours=utc_offset)).normalize()
+    keep = (local_day >= first_day) & (local_day <= last_day)
+    return starts[keep], ends[keep]
 
 
 def process_site(site, params, year, month, day, num_days, interval_min,
-                 solar_mins, temperature, out_dir, plot=False):
+                 solar_mins, temperature, jobs, buffer_days=3, plot=False):
+    """jobs: list of dicts with out_dir, optional start/end (survey dates) and solar_min.
+
+    A job without its own solar_min uses every value in `solar_mins`.
+    """
     times = build_time_grid(year, month, day, params["utc_offset"], num_days, interval_min)
     jd, sol_el = solar_elevation(times, params["lat"], params["lon"], params["elev"], temperature)
 
-    tag_min = len(solar_mins) > 1
-    for solar_min in solar_mins:
-        starts, ends = find_windows(times, sol_el, solar_min)
-        out_file = Path(out_dir) / output_name(year, site, solar_min, tag_min)
-        write_results(out_file, site, params["lat"], params["lon"], params["utc_offset"],
-                      solar_min, starts, ends)
-        note = "" if len(starts) else "  (no days reach this elevation)"
-        print(f"{site} solarMin={solar_min:g}: {len(starts)} windows -> {out_file}{note}")
-        if len(starts) and (sol_el[0] >= solar_min or sol_el[-1] >= solar_min):
-            print("  note: sun is above the minimum at the start/end of the period")
+    all_mins = set(solar_mins)
+    for job in jobs:
+        mins = [job["solar_min"]] if job.get("solar_min") is not None else solar_mins
+        all_mins.update(mins)
+        for solar_min in mins:
+            starts, ends = find_windows(times, sol_el, solar_min)
+            label = ""
+            if job.get("start") is not None:
+                first = job["start"] - pd.Timedelta(days=buffer_days)
+                last = job["end"] + pd.Timedelta(days=buffer_days)
+                starts, ends = subset_windows(starts, ends, params["utc_offset"], first, last)
+                label = f" [{first:%Y-%m-%d} to {last:%Y-%m-%d}]"
+            out_file = Path(job["out_dir"]) / output_name(year, site, solar_min)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            write_results(out_file, site, params["lat"], params["lon"], params["utc_offset"],
+                          solar_min, starts, ends)
+            note = "" if len(starts) else "  (no days reach this elevation)"
+            print(f"{site} solarMin={solar_min:g}{label}: {len(starts)} windows "
+                  f"-> {out_file}{note}")
+            if job.get("start") is None and len(starts) and (
+                    sol_el[0] >= solar_min or sol_el[-1] >= solar_min):
+                print("  note: sun is above the minimum at the start/end of the period")
 
     if plot:
         import matplotlib.pyplot as plt
+        mins = sorted(all_mins)
         fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True)
         ax1.plot(times, sol_el)
         ax1.set_ylabel("Solar elevation (deg)")
-        for m in solar_mins:
+        for m in mins:
             ax1.axhline(m, color="r", lw=0.5)
-        ax2.plot(times, sol_el >= solar_mins[0])
-        ax2.set_ylabel(f"Above {solar_mins[0]:g} deg")
+        ax2.plot(times, sol_el >= mins[0])
+        ax2.set_ylabel(f"Above {mins[0]:g} deg")
         ax1.set_title(f"{site} {year}")
         plt.show()
 
@@ -138,6 +192,13 @@ def parse_args(argv=None):
     p.add_argument("--out-dir", default="",
                    help="subfolder of the output folder, e.g. 2027/P1C1 (an absolute path "
                         "is used as is); default: the output folder itself")
+    p.add_argument("--survey-csv",
+                   help="CSV with columns site,start_date,end_date,solar_angle[,out_dir]; one "
+                        "output file per row (a bare filename is looked up in the data folder); "
+                        "output is limited "
+                        "to survey start - buffer through survey end + buffer (local days)")
+    p.add_argument("--buffer-days", type=int, default=3,
+                   help="days added before the survey start and after the end (default 3)")
     p.add_argument("--plot", action="store_true")
     p.add_argument("--list-sites", action="store_true")
     return p.parse_args(argv)
@@ -156,7 +217,14 @@ def main(argv=None):
         sites[name] = dict(lat=float(lat), lon=float(lon), elev=float(elev),
                            utc_offset=float(off))
 
-    names = list(sites) if [s.upper() for s in args.sites] == ["ALL"] else list(args.sites)
+    surveys = load_surveys(args.survey_csv, args.year) if args.survey_csv else None
+    if surveys is not None:
+        csv_sites = list(dict.fromkeys(s["site"] for s in surveys))
+        names = [n for n in csv_sites if not args.sites or n in args.sites]
+    elif [s.upper() for s in args.sites] == ["ALL"]:
+        names = list(sites)
+    else:
+        names = list(args.sites)
     names += [c[0] for c in args.custom_site if c[0] not in names]
     if not names:
         print("No sites given.", file=sys.stderr)
@@ -166,13 +234,23 @@ def main(argv=None):
         print(f"Unknown site(s): {', '.join(unknown)} (use --list-sites)", file=sys.stderr)
         return 2
 
-    out_dir = OUTPUT_ROOT / args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     num_days = args.num_days or default_num_days(args.year, args.month, args.day)
     for name in names:
+        if surveys is None:
+            jobs = [dict(out_dir=OUTPUT_ROOT / args.out_dir)]
+        else:
+            jobs = [dict(start=s["start"], end=s["end"], solar_min=s["solar_min"],
+                         out_dir=OUTPUT_ROOT / (s["out_dir"] or args.out_dir))
+                    for s in surveys if s["site"] == name]
+            keys = [(j["out_dir"], j["solar_min"]) for j in jobs]
+            if len(set(keys)) < len(keys):
+                print(f"{name} has several survey rows with the same output folder and "
+                      "solar_angle; give them different out_dir values (e.g. 2027/P1C1) "
+                      "to keep them apart.", file=sys.stderr)
+                return 2
         process_site(name, sites[name], args.year, args.month, args.day, num_days,
-                     args.interval, args.solar_min, args.temperature, out_dir, args.plot)
+                     args.interval, args.solar_min, args.temperature, jobs,
+                     args.buffer_days, args.plot)
     return 0
 
 
